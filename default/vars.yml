@@ -1,0 +1,35 @@
+vct_servicenow_url:
+  lib: custom
+  description: URL of your instance, without a slash at the end.
+  type: string
+  value: "'https://example.service-now.com'"
+vct_servicenow_user:
+  lib: custom
+  description: A user that can read every record of the tables you collect.
+  type: string
+  value: "'replace-me'"
+vct_servicenow_password:
+  lib: custom
+  description: The password of that user.
+  type: encryptedString
+  value: replace-me
+vct_servicenow_page_size:
+  lib: custom
+  description: Records per request. Lower it if ServiceNow needs more than 60 seconds for a request.
+  type: number
+  value: "3000"
+vct_enable_splunk_fields:
+  lib: custom
+  description: Set to true for the events of the Splunk add-on, with sourcetype and index. Set to false for JSON.
+  type: boolean
+  value: "true"
+vct_index_servicenow:
+  lib: custom
+  description: For Splunk only. The index for every event of this Pack.
+  type: string
+  value: "'main'"
+vct_datatype_servicenow:
+  lib: custom
+  description: The start of every datatype. The table follows, as in snow:incident.
+  type: string
+  value: "'snow'"

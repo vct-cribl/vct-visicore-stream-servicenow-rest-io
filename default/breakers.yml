@@ -1,0 +1,20 @@
+# One event per record.
+vct_servicenow:
+  lib: custom
+  description: One event per record.
+  minRawLength: 256
+  rules:
+    - name: result
+      condition: "true"
+      type: json_array
+      jsonArrayField: result
+      jsonExtractAll: false
+      timestampAnchorRegex: /^/
+      timestamp:
+        type: current
+        length: 150
+      timestampTimezone: utc
+      # The most that Cribl allows. A longer record would be cut.
+      maxEventBytes: 134217728
+      disabled: false
+      parserEnabled: false
