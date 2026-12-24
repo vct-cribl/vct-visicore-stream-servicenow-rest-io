@@ -1,0 +1,26 @@
+id: default
+groups: {}
+comments: []
+routes:
+  - id: vct_servicenow
+    name: vct_servicenow
+    final: true
+    disabled: false
+    pipeline: vct_servicenow
+    description: Records of ServiceNow tables
+    enableOutputExpression: false
+    targetContext: group
+    filter: datatype==C.vars.vct_datatype_servicenow
+    clones: []
+    output: __group
+  - id: default
+    name: Default
+    final: true
+    disabled: false
+    pipeline: passthru
+    description: Events that no other Route matches
+    enableOutputExpression: false
+    targetContext: group
+    filter: "true"
+    clones: []
+    output: __group

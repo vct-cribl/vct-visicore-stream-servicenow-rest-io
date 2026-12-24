@@ -1,0 +1,2817 @@
+# One Collector for each input of the Splunk Add-on for ServiceNow. They differ only in name, minute and settings line.
+#
+# The settings line, under manualDiscoverResult, has these keys. Only table and time are required.
+#   table       The table to collect.
+#   time        Its time field. A run continues after the last record it has seen, by this time and then by key.
+#   include     Fields to ask for, separated by commas. Without it, all of them.
+#   exclude     Fields to drop, separated by commas. Label fields have names of their own, such as dv_state.
+#   filter      A ServiceNow encoded query, such as active=true^priority=1. No ^NQ.
+#   key         The field that is different for every record. Without it, sys_id.
+#   event_time  The field with the time of the event, if that is not the time field.
+#
+# Cribl refuses YAML merge keys (<<), so each Collector is written out in full.
+vct_in_servicenow_incident:
+  type: collection
+  description: Incidents.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "0-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"incident","time":"sys_updated_on","exclude":"description"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_problem:
+  type: collection
+  description: Problems.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "1-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"problem","time":"sys_updated_on","exclude":"description"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_change_request:
+  type: collection
+  description: Change requests.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "2-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"change_request","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_change_task:
+  type: collection
+  description: Tasks of change requests.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "3-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"change_task","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_em_event:
+  type: collection
+  description: Events of Event Management.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "4-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"em_event","time":"sys_created_on","event_time":"time_of_event"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_sysevent:
+  type: collection
+  description: System events, such as logins.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "0-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"sysevent","time":"sys_created_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_syslog_transaction:
+  type: collection
+  description: Transactions, with who opened which page and how long it took.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "1-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"syslog_transaction","time":"sys_created_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_syslog:
+  type: collection
+  description: System log. ServiceNow and Splunk advise sysevent instead.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "2-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"syslog","time":"sys_created_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_sys_audit:
+  type: collection
+  description: Field changes of audited tables.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "3-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"sys_audit","time":"sys_created_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_sys_audit_delete:
+  type: collection
+  description: Deleted records of audited tables.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "4-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"sys_audit_delete","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb:
+  type: collection
+  description: Everything in the CMDB, including what the cmdb_ci tables hold.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "0-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_ci:
+  type: collection
+  description: All configuration items, including what the tables below hold.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "1-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_ci","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_ci_server:
+  type: collection
+  description: Servers.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "2-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_ci_server","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_ci_vm:
+  type: collection
+  description: Virtual machines.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "3-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_ci_vm","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_ci_app_server:
+  type: collection
+  description: Application servers.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "4-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_ci_app_server","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_ci_db_instance:
+  type: collection
+  description: Database instances.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "0-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_ci_db_instance","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_ci_infra_service:
+  type: collection
+  description: Infrastructure services.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "1-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_ci_infra_service","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_ci_service:
+  type: collection
+  description: Business services.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "2-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_ci_service","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmdb_rel_ci:
+  type: collection
+  description: Relations between configuration items.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "3-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmdb_rel_ci","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_cmn_location:
+  type: collection
+  description: Locations.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "4-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"cmn_location","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_sys_user:
+  type: collection
+  description: Users.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "0-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"sys_user","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_sys_user_group:
+  type: collection
+  description: User groups.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "1-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"sys_user_group","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow
+
+vct_in_servicenow_sys_choice:
+  type: collection
+  description: Labels of choice fields.
+  ttl: 4h
+  ignoreGroupJobsLimit: false
+  removeFields: []
+  resumeOnBoot: true
+  workerAffinity: false
+  schedule:
+    enabled: false
+    # Every 5 minutes. The first minute differs between Collectors, because Cribl runs 8 scheduled jobs at once by default.
+    cronSchedule: "2-59/5 * * * *"
+    # A run never starts before the last one has ended. A missed run is not replayed: the next one continues.
+    maxConcurrentRuns: 1
+    skippable: true
+    resumeMissed: false
+    run:
+      mode: run
+      timeRangeType: relative
+      # Earliest counts only for the first run. Latest is 5 minutes ago, so that late records have time to arrive.
+      earliest: -7d@m
+      latest: -5m@m
+      expression: "true"
+      logLevel: info
+      jobTimeout: "0"
+      minTaskSize: 1MB
+      maxTaskSize: 10MB
+      rescheduleDroppedTasks: true
+      maxTaskReschedule: 1
+      stateTracking:
+        enabled: true
+        # The time and the key of the last record.
+        stateUpdateExpression: >-
+          ({table: __collectible.table, at: JSON.parse(_raw)[__collectible.time].value,
+          last: JSON.parse(_raw)[__collectible.key || 'sys_id'].value})
+        # The later record always wins, so an old run never moves state back.
+        stateMergeExpression: >-
+          Object.assign({}, prevState, {[newState.table]: prevState[newState.table]
+          && prevState[newState.table].at + prevState[newState.table].last > newState.at + newState.last
+          ? prevState[newState.table] : newState})
+  collector:
+    type: rest
+    destructive: false
+    encoding: utf8
+    conf:
+      discovery:
+        discoverType: json
+        discoverDataField: items
+        manualDiscoverResult: >-
+          {"items":[
+          {"table":"sys_choice","time":"sys_updated_on"}
+          ]}
+      collectMethod: get
+      collectUrl: "`${C.vars.vct_servicenow_url}/api/now/table/${table}`"
+      collectRequestParams:
+        # Continues after the last record of the page, else after the last record in state, else at Earliest. Not by offset:
+        # a record that changes while pages are read would shift the others, and one would be missed.
+        - name: sysparm_query
+          value: >-
+            '{filter}{time}={at}^{key}>{last}^NQ{filter}{time}>{at}^{time}<{end}^ORDERBY{time},{key}'
+            .split('{filter}').join(__e.filter ? __e.filter + '^' : '')
+            .split('{time}').join(time)
+            .split('{key}').join(__e.key || 'sys_id')
+            .split('{at}').join(__e[time + '.value']
+            || (state['' + table] || {}).at || new Date(earliest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+            .split('{last}').join(__e[(__e.key || 'sys_id') + '.value']
+            || (state['' + table] || {}).last || '0')
+            .split('{end}').join(new Date(latest * 1000).toISOString().slice(0, 19).replace('T', ' '))
+        - name: sysparm_limit
+          value: C.vars.vct_servicenow_page_size
+        - name: sysparm_fields
+          value: "__e.include ? [__e.include, time, __e.key || 'sys_id', __e.event_time].filter(Boolean).join(',') : ''"
+        # Value and label of each field. Times are in UTC only as values.
+        - name: sysparm_display_value
+          value: "'all'"
+        - name: sysparm_exclude_reference_link
+          value: "'true'"
+      collectRequestHeaders:
+        - name: Accept
+          value: "'application/json'"
+        - name: Authorization
+          value: "'Basic ' + C.Encode.base64(C.vars.vct_servicenow_user + ':' + C.vars.vct_servicenow_password)"
+      pagination:
+        type: response_body
+        # Cribl takes the last match, which is the last record of the page. Each time field and key needs a line here. A page
+        # without records has no match, and ends the run.
+        attribute: [sys_updated_on.value, sys_created_on.value, sys_id.value]
+        maxPages: 0
+      authentication: none
+      timeout: 90
+      # The query has the exact window.
+      disableTimeFilter: true
+      decodeUrl: true
+      rejectUnauthorized: true
+      captureHeaders: false
+      stopOnEmptyResults: false
+      safeHeaders: []
+      retryRules:
+        type: backoff
+        interval: 1000
+        limit: 5
+        multiplier: 2
+        maxIntervalMs: 20000
+        codes: [429, 500, 502, 503, 504]
+        enableHeader: true
+        retryHeaderName: retry-after
+        retryConnectTimeout: true
+        retryConnectReset: true
+  input:
+    type: collection
+    # Longer than the request timeout. Otherwise a page that stalls is cut in two, and part of it is lost.
+    staleChannelFlushMs: 120000
+    sendToRoutes: true
+    preprocess:
+      disabled: true
+    throttleRatePerSec: "0"
+    breakerRulesets:
+      - vct_servicenow
+    metadata:
+      - name: datatype
+        value: C.vars.vct_datatype_servicenow

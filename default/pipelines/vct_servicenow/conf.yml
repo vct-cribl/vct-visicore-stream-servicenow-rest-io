@@ -1,0 +1,56 @@
+output: default
+streamtags: []
+groups: {}
+asyncFuncTimeout: 1000
+description: Gives a record the same time, fields and format as the Splunk Add-on for ServiceNow.
+functions:
+  - id: eval
+    description: Adds the table to the datatype and removes what Cribl added.
+    filter: "true"
+    disabled: false
+    conf:
+      add:
+        - name: datatype
+          value: "`${datatype}:${__collectible.table}`"
+      remove: [host, source, cribl_breaker]
+  - id: code
+    description: Reads the time and writes the event. A field state becomes state and dv_state, its value and its label.
+    filter: "true"
+    disabled: false
+    conf:
+      maxNumOfIterations: 5000
+      activeLogSampleRate: 1
+      useUniqueLogChannel: false
+      code: |-
+        const record = JSON.parse(__e._raw);
+        const { time, event_time, exclude } = __e.__collectible;
+        const when = (record[event_time] || {}).value || record[time].value;
+        const without = (exclude || '').split(',');
+        const fields = {};
+        for (const name of Object.keys(record)) {
+          fields[name] = record[name].value;
+          fields['dv_' + name] = record[name].display_value;
+        }
+        for (const name of without) delete fields[name.trim()];
+        __e._time = Date.parse(when.replace(' ', 'T') + 'Z') / 1000;
+        if (C.vars.vct_enable_splunk_fields) {
+          // The format of the Splunk add-on. It has no double quotes inside a value.
+          __e._raw = 'endpoint="' + C.vars.vct_servicenow_url + '"';
+          for (const name of Object.keys(fields)) __e._raw += ',' + name + '="' + String(fields[name]).replace(/"/g, '') + '"';
+        } else {
+          __e._raw = JSON.stringify(fields);
+        }
+  - id: eval
+    description: Sets the other fields of the Splunk add-on. Off if vct_enable_splunk_fields is false.
+    filter: C.vars.vct_enable_splunk_fields
+    disabled: false
+    conf:
+      add:
+        - name: host
+          value: C.vars.vct_servicenow_url
+        - name: source
+          value: C.vars.vct_servicenow_url
+        - name: sourcetype
+          value: datatype
+        - name: index
+          value: C.vars.vct_index_servicenow

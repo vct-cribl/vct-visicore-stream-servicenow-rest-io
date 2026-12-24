@@ -1,0 +1,21 @@
+{
+  "name": "vct-visicore-stream-servicenow-rest-io",
+  "version": "0.1.0",
+  "minLogStreamVersion": "4.21.0",
+  "author": "VisiCore Tech - CriblPacks@VisiCoreTech.com",
+  "description": "Collects ServiceNow tables with the same 23 inputs as the Splunk Add-on for ServiceNow, and writes the same events.",
+  "displayName": "VisiCore - ServiceNow",
+  "tags": {
+    "streamtags": [
+      "vct",
+      "servicenow"
+    ],
+    "dataType": [
+      "events"
+    ],
+    "useCase": [
+      "routing"
+    ]
+  },
+  "exports": []
+}
